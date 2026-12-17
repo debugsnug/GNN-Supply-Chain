@@ -1,0 +1,130 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+
+\title{Direction-Aware Graph Neural Networks for Software Supply Chain Attack Detection}
+
+\author{
+  \IEEEauthorblockN{Anonymous Author(s)}
+  \IEEEauthorblockA{Submission Draft}
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Software supply chain attacks—including typosquatting, dependency confusion, maintainer account takeovers, and transitive payload injection—exploit the interconnected structure of modern package ecosystems such as npm and PyPI. Existing metadata- and static-analysis-based detectors evaluate packages in isolation, failing to capture transitive risk propagation across dependency chains. We present \textbf{SC-GNN} (Supply Chain Graph Neural Network), a direction-aware message-passing architecture that separates upstream dependency risk propagation from downstream consumer context using gated residual connections. We evaluate SC-GNN against standard GNNs (GCN, GAT, GraphSAGE), a one-class anomaly detector (AnomalyGNN), and four tabular baselines (Logistic Regression, Random Forest, HistGBM, and Tabular MLP) on both a chronological real-world benchmark built from 2,000+ OpenSSF \texttt{malicious-packages} OSV advisories paired with real PyPI dependency graphs and a multi-attack synthetic benchmark. While tabular models match GNNs on direct leaf-level detection when local metadata is discriminative, on \textbf{transitive compromise detection}—where downstream packages have benign local features—SC-GNN achieves \textbf{0.644 PR-AUC} and \textbf{0.910 ROC-AUC}, outperforming the best tabular baseline (HistGBM: 0.377 PR-AUC, 0.793 ROC-AUC) by \textbf{+0.267 PR-AUC} and achieving \textbf{2.4$\times$ higher Recall@1\%FPR} (0.339 vs.\ 0.143). Furthermore, our pure-PyTorch $O(|E|)$ sparse implementation scales to 100,000-package graphs (220,424 edges) in $\sim$1.02s on CPU.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Software Supply Chain Security, Graph Neural Networks, Dependency Graphs, Malware Detection, PyPI, npm
+\end{IEEEkeywords}
+
+\section{Introduction}
+Modern software development relies heavily on open-source package registries such as npm and PyPI, where a single application routinely pulls hundreds of transitive dependencies. Adversaries exploit this structure via typosquatting, dependency confusion, compromised maintainer accounts, and stealthy transitive injections~\cite{ohm2020backstabbers}.
+
+Conventional defenses inspect individual packages in isolation using lexical heuristics, install-script rules, or tabular classifiers. While effective when a malicious package exhibits obvious local anomalies, isolated classifiers fail when risk is \emph{relational}—for example, when a benign-looking library inherits compromise from an upstream transitive dependency. Conversely, naive undirected or symmetric Graph Neural Networks (GNNs) such as GCN~\cite{kipf2017gcn} and GAT~\cite{velickovic2018gat} blur the asymmetric semantics of dependency edges: in a dependency graph $u \to v$ ($u$ depends on $v$), \emph{malicious payload risk} flows upstream-to-downstream ($v \to u$), whereas \emph{popularity and consumer trust} flow in the opposite direction ($u \to v$).
+
+We make the following contributions:
+\begin{enumerate}
+    \item \textbf{SC-GNN Architecture:} A direction-aware, gated residual GNN that models upstream risk propagation and downstream consumer context with separate learned operators.
+    \item \textbf{Real-World OSV + PyPI Benchmark:} A leakage-free chronological evaluation combining real PyPI advisories from the OpenSSF \texttt{malicious-packages} repository~\cite{openssf_malicious} with real PyPI dependency subgraphs across both \emph{direct} and \emph{transitive compromise} tasks.
+    \item \textbf{Rigorous Baselines \& Scalability:} Multi-seed comparisons against tabular ML baselines, standard GNNs, one-class anomaly detection, zero-day holdout splits, and wall-clock CPU scaling up to 100,000 packages.
+\end{enumerate}
+
+\section{Threat Model \& Problem Formulation}
+Let $\mathcal{G} = (\mathcal{V}, \mathcal{E}, \mathbf{X})$ denote an attributed directed dependency graph, where each node $v \in \mathcal{V}$ represents a package release with observable feature vector $\mathbf{x}_v \in \mathbb{R}^d$, and each directed edge $(u, v) \in \mathcal{E}$ indicates that package $u$ depends on $v$. We study two node-level security tasks:
+\begin{itemize}
+    \item \textbf{Task A (Direct Detection):} Identify packages $v \in \mathcal{V}$ that are directly malicious ($y_v = 1$).
+    \item \textbf{Task B (Transitive Compromise Detection):} Identify all packages $u \in \mathcal{V}$ that are either directly malicious or transitively depend on a malicious package ($y_u = 1$ if $\exists v \in \mathcal{V}$ reachable from $u$ with $v$ malicious).
+\end{itemize}
+Crucially, models receive \emph{only} pre-advisory observable features (lexical/typosquatting signals, version structure, and graph topology); post-disclosure OSV advisory fields are strictly excluded to prevent label leakage.
+
+\section{Methodology: SC-GNN}
+Given initial node features $\mathbf{x}_v$, SC-GNN first computes a local projection $\mathbf{h}_v^{(0)} = \mathrm{GELU}(\mathrm{LN}(\mathbf{W}_0 \mathbf{x}_v))$. At each layer $\ell \in \{1, \dots, L\}$, SC-GNN aggregates messages separately over reversed edges $\mathcal{E}_{\mathrm{rev}} = \{(v, u) : (u, v) \in \mathcal{E}\}$ (upstream dependencies propagating risk to dependents) and forward edges $\mathcal{E}$ (downstream consumers):
+\begin{align}
+    \mathbf{m}_v^{\mathrm{up}} &= \mathrm{SAGE}_{\mathrm{up}}^{(\ell)}\!\left(\mathbf{h}^{(\ell-1)}, \mathcal{E}_{\mathrm{rev}}\right), \\
+    \mathbf{m}_v^{\mathrm{dn}} &= \mathrm{SAGE}_{\mathrm{dn}}^{(\ell)}\!\left(\mathbf{h}^{(\ell-1)}, \mathcal{E}\right), \\
+    \mathbf{g}_v^{(\ell)} &= \sigma\!\left(\mathbf{W}_g^{(\ell)} \left[\mathbf{h}_v^{(\ell-1)} \,\|\, \mathbf{m}_v^{\mathrm{up}} \,\|\, \mathbf{m}_v^{\mathrm{dn}}\right]\right), \\
+    \mathbf{h}_v^{(\ell)} &= \mathrm{LN}\!\left(\mathbf{h}_v^{(\ell-1)} + \mathbf{g}_v^{(\ell)} \odot \mathrm{GELU}\!\left(\mathbf{m}_v^{\mathrm{up}} + \mathbf{m}_v^{\mathrm{dn}}\right)\right).
+\end{align}
+To preserve local package signals against over-smoothing, the final classifier operates on $\left[\mathbf{h}_v^{(0)} \,\|\, \mathbf{h}_v^{(L)}\right]$ and is trained with class-weighted cross-entropy loss to handle severe class imbalance.
+
+\section{Experimental Evaluation}
+
+\subsection{Datasets \& Setup}
+\textbf{Real PyPI + OpenSSF OSV Dataset:} We extract a chronological sample of real PyPI malicious advisories from \texttt{ossf/malicious-packages}~\cite{openssf_malicious} and pair them with real PyPI dependency subgraphs (360 installed distributions, 4,105 dependency edges), attaching matched benign leaf packages so degree alone is not a shortcut. Splits are strictly chronological (70\% train, 15\% validation, 15\% test) over 3 random seeds.
+
+\textbf{Synthetic Multi-Attack Benchmark:} To evaluate attack-type breakdown and zero-day holdout generalization, we also evaluate on scale-free dependency graphs (120 graphs, 24-dim features) covering compromised maintainers, typosquatting, dependency confusion, and transitive injection.
+
+\subsection{Real-World PyPI + OSV Results}
+Table~\ref{tab:real_osv} reports 3-seed mean $\pm$ std on the real PyPI + OSV benchmark (see also Fig.~\ref{fig:real_osv}). On \textbf{Task A (Direct)}, SC-GNN achieves $1.000$ ROC-AUC and $0.999+$ Recall@1\%FPR, outperforming GCN ($0.386$ PR-AUC), GAT ($0.942$), and GraphSAGE ($0.829$). On \textbf{Task B (Transitive Compromise)}, where downstream packages have benign local features, tabular models plateau at $0.361$--$0.377$ PR-AUC and undirected GCN/GAT collapse ($0.125$--$0.140$ PR-AUC), whereas \textbf{SC-GNN reaches $0.644 \pm 0.125$ PR-AUC and $0.910 \pm 0.029$ ROC-AUC}.
+
+\begin{table}[t]
+\centering
+\caption{PyPI-Only Real OSV Benchmark (3 Seeds, Chronological Split).}
+\label{tab:real_osv}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Model} & \textbf{Direct PR-AUC} & \textbf{Trans. PR-AUC} & \textbf{Trans. ROC-AUC} & \textbf{Trans. R@1\%FPR} \\
+\midrule
+LogReg        & $1.000 \pm 0.000$ & $0.361 \pm 0.088$ & $0.777 \pm 0.022$ & $0.110 \pm 0.019$ \\
+RandomForest  & $1.000 \pm 0.000$ & $0.364 \pm 0.073$ & $0.791 \pm 0.027$ & $0.113 \pm 0.035$ \\
+HistGBM       & $1.000 \pm 0.000$ & $0.377 \pm 0.081$ & $0.793 \pm 0.023$ & $0.143 \pm 0.006$ \\
+TabularMLP    & $0.957 \pm 0.061$ & $0.375 \pm 0.053$ & $0.796 \pm 0.021$ & $0.125 \pm 0.042$ \\
+\midrule
+GCN           & $0.386 \pm 0.358$ & $0.125 \pm 0.045$ & $0.512 \pm 0.017$ & $0.007 \pm 0.010$ \\
+GAT           & $0.942 \pm 0.082$ & $0.140 \pm 0.065$ & $0.504 \pm 0.073$ & $0.019 \pm 0.017$ \\
+GraphSAGE     & $0.829 \pm 0.242$ & $0.360 \pm 0.086$ & $0.756 \pm 0.025$ & $0.124 \pm 0.001$ \\
+AnomalyGNN    & $0.118 \pm 0.026$ & $0.130 \pm 0.039$ & $0.545 \pm 0.035$ & $0.000 \pm 0.000$ \\
+\textbf{SC-GNN (Ours)} & $\mathbf{1.000 \pm 0.000}$ & $\mathbf{0.644 \pm 0.125}$ & $\mathbf{0.910 \pm 0.029}$ & $\mathbf{0.339 \pm 0.036}$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../results/real_osv_benchmark.pdf}
+\caption{PR-AUC comparison on real PyPI + OpenSSF OSV direct detection (left) and transitive compromise detection (right).}
+\label{fig:real_osv}
+\end{figure}
+
+\subsection{Wall-Clock Scalability}
+Table~\ref{tab:scale} reports median CPU inference latency (single-node PyTorch 2.9.0+cpu) on scale-free dependency graphs up to 100,000 packages (220,424 edges). All architectures exhibit near-linear $O(|E|)$ scaling, with SC-GNN completing full-graph inference on 100k nodes in $1.02$s (Fig.~\ref{fig:scale}).
+
+\begin{table}[t]
+\centering
+\caption{Measured CPU Wall-Clock Inference Latency (ms).}
+\label{tab:scale}
+\begin{tabular}{rrrrrr}
+\toprule
+\textbf{Nodes} & \textbf{Edges} & \textbf{SC-GNN} & \textbf{GCN} & \textbf{GAT} & \textbf{GraphSAGE} \\
+\midrule
+1,000   & 2,136   & 25.54   & 9.54   & 20.93   & 13.84  \\
+10,000  & 21,984  & 76.48   & 29.75  & 88.10   & 26.41  \\
+100,000 & 220,424 & 1015.35 & 379.80 & 1009.33 & 254.83 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../results/gnn_scalability_results.pdf}
+\caption{Wall-clock CPU inference latency and memory scaling from 100 to 100,000 packages.}
+\label{fig:scale}
+\end{figure}
+
+\section{Limitations \& Future Work}
+While our real-world evaluation leverages genuine OpenSSF OSV advisories and real PyPI dependency edges, the benign pool is currently bounded by locally installed PyPI distributions rather than a full registry crawl, and source-code AST/install-script features are not extracted directly from removed malware tarballs. Extending the benign graph to full-registry snapshots and incorporating static AST features from source archives are natural next steps.
+
+\section{Conclusion}
+We presented SC-GNN, a direction-aware risk-propagation GNN for software supply chain attack detection. Across real OpenSSF PyPI advisories and dependency graphs, SC-GNN substantially outperforms both tabular ML baselines (+0.267 PR-AUC) and standard GNNs on transitive compromise detection while scaling to 100,000-node graphs in $\sim$1s on CPU.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+\end{document}

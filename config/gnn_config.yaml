@@ -1,0 +1,36 @@
+# Configuration for GNN Supply Chain Attack Detection
+seed: 42
+num_seeds: 3
+
+data:
+  num_graphs: 120
+  avg_nodes: 60
+  malicious_graph_ratio: 0.35
+  malicious_node_ratio: 0.04
+  num_features: 24
+  train_ratio: 0.70
+  val_ratio: 0.15
+  test_ratio: 0.15
+  temporal_split: true
+
+model:
+  hidden_dim: 64
+  num_layers: 3
+  num_heads: 4
+  dropout: 0.25
+  latent_dim: 16
+
+training:
+  epochs: 40
+  batch_size: 16
+  learning_rate: 0.002
+  weight_decay: 0.0005
+  patience: 10
+  use_class_weights: true
+  augmentation:
+    edge_drop_prob: 0.1
+    feature_mask_prob: 0.1
+
+evaluation:
+  target_fpr: 0.01
+  zero_day_held_out_attack: "transitive_injection"
